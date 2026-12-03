@@ -21,7 +21,8 @@ use crate::path_normalization::canonicalize_path;
 use crate::{
     absolute_path::AbsolutePathBuf,
     macos_permissions::{
-        FileSystemSandboxPolicy, NetworkSandboxPolicy, WritableRoot as MacosWritableRoot,
+        FileSystemSandboxPolicy, NetworkSandboxPolicy, PROTECTED_METADATA_PATH_NAMES,
+        WritableRoot as MacosWritableRoot,
     },
 };
 use anyhow::Result;
@@ -351,14 +352,15 @@ fn push_macos_root(out: &mut Vec<MacosWritableRoot>, root: PathBuf) {
     let Ok(root) = AbsolutePathBuf::from_absolute_path(root) else {
         return;
     };
-    let read_only_subpaths = protected_subpaths(root.as_path())
-        .into_iter()
-        .filter_map(|path| AbsolutePathBuf::from_absolute_path(path).ok())
+    let read_only_subpaths = PROTECTED_METADATA_PATH_NAMES
+        .iter()
+        .map(|name| root.join(name))
+        .filter(|path| path.as_path().exists())
         .collect();
     out.push(MacosWritableRoot {
         root,
         read_only_subpaths,
-        protected_metadata_names: PROTECTED_SUBDIRS
+        protected_metadata_names: PROTECTED_METADATA_PATH_NAMES
             .iter()
             .map(|name| (*name).to_string())
             .collect(),

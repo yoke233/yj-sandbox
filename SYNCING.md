@@ -79,6 +79,20 @@ The global vendor baseline is unchanged. Before applying verbatim changes,
 reconcile the baseline checks for files added or selectively ported after that
 baseline, and review the Windows setup paths moved upstream.
 
+macOS was selectively updated against Codex commit
+`ec746e0366ab26dae37f3a24d46fc081238e4c05`. Process scratch grants now use
+the same exclusions as other writable roots ([#46571](https://github.com/openai/codex/pull/46571)),
+including `.aws` metadata ([#48176](https://github.com/openai/codex/pull/48176)).
+Seatbelt restricts mutating `fcntl` calls and narrows Mach service access
+([#46500](https://github.com/openai/codex/pull/46500),
+[#46532](https://github.com/openai/codex/pull/46532),
+[#46583](https://github.com/openai/codex/pull/46583)). Network-enabled policies
+restore system TLS trust evaluation ([#48565](https://github.com/openai/codex/pull/48565)).
+Global basename exclusions continue to apply after directory moves
+([#47920](https://github.com/openai/codex/pull/47920)).
+Process capture already retries denied process-group signals per member.
+Codex app-server sockets and managed proxy setup are outside this port.
+
 ## Sync boundaries
 
 ### Verbatim

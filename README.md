@@ -54,7 +54,7 @@ Schannel path as of 2026-09-04 (`openai/codex#17459` is still open); see
 Place only the main CLI on `PATH`. Keep the helpers in the package directory:
 
 ```text
-yj-sandbox-v0.7.0-windows-x86_64/
+yj-sandbox-v0.7.1-windows-x86_64/
 ├── bin/
 │   └── yj-sandbox-run.exe
 └── yj-sandbox-resources/

@@ -7,7 +7,7 @@
 use crate::absolute_path::AbsolutePathBuf;
 use std::path::Path;
 
-pub(crate) const PROTECTED_METADATA_PATH_NAMES: &[&str] = &[".git", ".agents", ".codex"];
+pub(crate) const PROTECTED_METADATA_PATH_NAMES: &[&str] = &[".git", ".agents", ".codex", ".aws"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum NetworkSandboxPolicy {

@@ -22,38 +22,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Windows Rust target
+        run: rustup target add --toolchain stable aarch64-pc-windows-msvc
+
       - name: Verify release version
         run: |
           if ($env:GITHUB_REF_TYPE -ne 'tag') { exit 0 }
           $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
-          $packageVersion = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $packageVersion = (rustup run stable cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ($tagVersion -ne $packageVersion) {
             throw "release tag $env:GITHUB_REF_NAME does not match Cargo version $packageVersion"
           }
 
       - name: Build
-        run: cargo build --release --bins
+        run: rustup run stable cargo build --release --bins
 
       - name: Build ARM64
         run: |
           $target = "aarch64-pc-windows-msvc"
-          $sysroot = (rustc --print sysroot).Trim()
-          $targetLib = Join-Path $sysroot "lib\rustlib\$target\lib"
-          if (-not (Test-Path -LiteralPath $targetLib)) {
-            throw "Rust target $target is not installed in $sysroot"
-          }
-
           $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsInstall = (& $vswhere -latest -products * -property installationPath).Trim()
-          if ([string]::IsNullOrWhiteSpace($vsInstall)) {
-            throw "Visual Studio installation not found"
+          $linker = & $vswhere -all -products * -property installationPath | ForEach-Object {
+            $versionFile = Join-Path $_ "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+            if (-not (Test-Path -LiteralPath $versionFile)) { return }
+            $vcVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+            $candidate = Join-Path $_ "VC\Tools\MSVC\$vcVersion\bin\Hostx64\arm64\link.exe"
+            if (Test-Path -LiteralPath $candidate) { $candidate }
+          } | Select-Object -First 1
+          if (-not $linker) {
+            throw "No installed Visual Studio toolchain has an ARM64 linker"
           }
-          $vcVersion = (Get-Content (Join-Path $vsInstall "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt")).Trim()
-          $vcTools = Join-Path $vsInstall "VC\Tools\MSVC\$vcVersion"
-          $linker = Join-Path $vcTools "bin\Hostx64\arm64\link.exe"
-          if (-not (Test-Path -LiteralPath $linker)) {
-            throw "ARM64 linker not found: $linker"
-          }
+          $vcTools = (Get-Item -LiteralPath $linker).Directory.Parent.Parent.Parent.FullName
 
           $kitsRoot = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots").KitsRoot10
           $sdkVersion = Get-ChildItem (Join-Path $kitsRoot "Lib") -Directory |
@@ -70,7 +68,7 @@ jobs:
             (Join-Path $kitsRoot "Lib\$sdkVersion\um\arm64")
             (Join-Path $kitsRoot "Lib\$sdkVersion\ucrt\arm64")
           ) -join ";"
-          cargo build --release --bins --target $target
+          rustup run stable cargo build --release --bins --target $target
 
       - name: Gemini Windows E2E
         timeout-minutes: 5
@@ -116,26 +114,15 @@ jobs:
 
   build-macos:
     name: Build macOS x86_64/aarch64
-    runs-on: [self-hosted, macOS, X64]
+    runs-on: macos-15-intel
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Rust toolchain
-        run: |
-          set -euo pipefail
-          rustup_bin="$HOME/.rustup/toolchains/stable-x86_64-apple-darwin/bin"
-          if [ -x "$rustup_bin/cargo" ]; then
-            echo "CARGO=$rustup_bin/cargo" >> "$GITHUB_ENV"
-            echo "RUSTC=$rustup_bin/rustc" >> "$GITHUB_ENV"
-            echo "$rustup_bin" >> "$GITHUB_PATH"
-          else
-            echo "CARGO=cargo" >> "$GITHUB_ENV"
-            echo "RUSTC=rustc" >> "$GITHUB_ENV"
-          fi
-          echo "/usr/local/bin" >> "$GITHUB_PATH"
+      - name: Install Rust targets
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
 
       - name: Verify release version
         run: |
@@ -150,18 +137,13 @@ jobs:
 
       - name: Test
         run: |
-          "$CARGO" test --all-targets --target x86_64-apple-darwin
+          cargo test --all-targets --target x86_64-apple-darwin
 
       - name: Build
         run: |
           set -euo pipefail
-          if [ -x /usr/local/bin/rustup ]; then
-            /usr/local/bin/rustup target add x86_64-apple-darwin aarch64-apple-darwin
-          elif command -v rustup >/dev/null 2>&1; then
-            rustup target add x86_64-apple-darwin aarch64-apple-darwin
-          fi
-          "$CARGO" build --release --bin "$BIN_NAME" --target x86_64-apple-darwin
-          "$CARGO" build --release --bin "$BIN_NAME" --target aarch64-apple-darwin
+          cargo build --release --bin "$BIN_NAME" --target x86_64-apple-darwin
+          cargo build --release --bin "$BIN_NAME" --target aarch64-apple-darwin
           lipo -create \
             -output target/yj-sandbox-run-universal \
             target/x86_64-apple-darwin/release/$BIN_NAME \
@@ -201,7 +183,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [build-windows, build-macos]
-    runs-on: [self-hosted, macOS, X64]
+    runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     defaults:
       run:
@@ -215,7 +197,7 @@ jobs:
       - name: Checksums
         run: |
           set -euo pipefail
-          (cd dist && find . -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec shasum -a 256 {} + | sed 's#  ./#  #' > SHA256SUMS.txt)
+          (cd dist && find . -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec sha256sum {} + | sed 's#  ./#  #' > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Create release

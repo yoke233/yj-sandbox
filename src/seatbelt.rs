@@ -21,18 +21,12 @@ use url::Url;
 
 const MACOS_SEATBELT_BASE_POLICY: &str = include_str!("seatbelt_base_policy.sbpl");
 const MACOS_SEATBELT_NETWORK_POLICY: &str = include_str!("seatbelt_network_policy.sbpl");
+// System libcurl needs this service for TLS, but Unix-only profiles do not.
+const MACOS_SEATBELT_TLS_TRUST_POLICY: &str =
+    "(allow mach-lookup (global-name \"com.apple.TrustEvaluationAgent\"))\n";
 const MACOS_SEATBELT_PREFERENCES_POLICY: &str = include_str!("seatbelt_preferences_policy.sbpl");
 const MACOS_RESTRICTED_READ_ONLY_PLATFORM_DEFAULTS: &str =
     include_str!("seatbelt_read_only_platform_defaults.sbpl");
-// Ordinary processes need system scratch directories for compatibility, but filesystem helpers
-// must not inherit scratch access beyond the paths their permission profile explicitly grants.
-const MACOS_PROCESS_PLATFORM_DEFAULTS: &str = r#"
-(allow file-read* (subpath "/Applications"))
-(allow file-read* file-test-existence file-write* (subpath "/tmp"))
-(allow file-read* file-write* (subpath "/private/tmp"))
-(allow file-read* file-write* (subpath "/var/tmp"))
-(allow file-read* file-write* (subpath "/private/var/tmp"))
-"#;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum MacosSeatbeltProfile {
@@ -336,6 +330,9 @@ fn dynamic_network_policy_for_network(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
             ));
         }
+        if proxy.allow_local_binding || !proxy.ports.is_empty() {
+            policy.push_str(MACOS_SEATBELT_TLS_TRUST_POLICY);
+        }
         let unix_socket_policy = unix_socket_policy(proxy);
         if !unix_socket_policy.is_empty() {
             policy.push_str("; allow unix domain sockets for local IPC\n");
@@ -364,7 +361,7 @@ fn dynamic_network_policy_for_network(
             policy.push_str("; allow unix domain sockets for local IPC\n");
             policy.push_str(&unix_socket_policy);
         }
-        format!("{policy}{MACOS_SEATBELT_NETWORK_POLICY}")
+        format!("{policy}{MACOS_SEATBELT_NETWORK_POLICY}{MACOS_SEATBELT_TLS_TRUST_POLICY}")
     } else {
         String::new()
     }
@@ -421,9 +418,16 @@ fn normalize_top_level_alias_for_sandbox(
     }) else {
         return Ok(path);
     };
-    if !std::fs::symlink_metadata(top_level).is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        return Ok(path);
+    match std::fs::symlink_metadata(top_level) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {}
+        Ok(_) => return Ok(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(err) => {
+            return Err(SeatbeltPreparationError::FileSystem(format!(
+                "failed to inspect top-level alias {} for Seatbelt: {err}",
+                top_level.display()
+            )));
+        }
     }
 
     let canonical_top_level = top_level.canonicalize().map_err(|err| {
@@ -616,15 +620,8 @@ fn protected_metadata_names_for_writable_root(
     names
 }
 
-fn build_seatbelt_unreadable_glob_policy(
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    cwd: &Path,
-) -> String {
-    // Seatbelt does not understand the filesystem policy's glob syntax directly.
-    // Convert each unreadable pattern into anchored read/write denies. Also deny
-    // renaming directories that could contain matches so the protected files
-    // cannot be moved beyond the path where the glob applies.
-    let unreadable_globs = file_system_sandbox_policy.get_unreadable_globs_with_cwd(cwd);
+fn build_seatbelt_unreadable_glob_policy(unreadable_globs: Vec<String>) -> String {
+    // Scoped glob denies also pin ancestor directories to keep the paths in scope.
     if unreadable_globs.is_empty() {
         return String::new();
     }
@@ -635,12 +632,24 @@ fn build_seatbelt_unreadable_glob_policy(
             patterns.insert(pattern);
         }
         for pattern in patterns {
-            let Some(regex) = seatbelt_regex_for_unreadable_glob(&pattern) else {
+            let global_literal_basename = pattern.strip_prefix("/**/").is_some_and(|name| {
+                !matches!(name, "" | "." | "..")
+                    && !name.contains(['/', '*', '?', '[', ']', '{', '}', '\\'])
+            });
+            let Some(mut regex) = seatbelt_regex_for_unreadable_glob(&pattern) else {
                 continue;
             };
+            if global_literal_basename {
+                // Protect matching directories' contents without pinning unrelated ancestors.
+                regex.pop();
+                regex.push_str("(/.*)?$");
+            }
             let regex = regex.replace('"', "\\\"");
             policy_components.push(format!(r#"(deny file-read* (regex #"{regex}"))"#));
             policy_components.push(format!(r#"(deny file-write* (regex #"{regex}"))"#));
+            if global_literal_basename {
+                continue;
+            }
             for ancestor in Path::new(&pattern).ancestors().skip(1) {
                 let Some(regex) = ancestor
                     .to_str()
@@ -805,6 +814,55 @@ fn seatbelt_regex_for_glob(pattern: &str, glob_match: GlobMatch) -> Option<Strin
     Some(regex)
 }
 
+fn add_process_scratch_roots(
+    policy: &FileSystemSandboxPolicy,
+    cwd: &Path,
+    unreadable_roots: &[AbsolutePathBuf],
+    writable_roots: &mut Vec<WritableRoot>,
+) -> Vec<SeatbeltAccessRoot> {
+    let mut read_only = Vec::new();
+    if !policy.has_full_disk_write_access() {
+        read_only.extend(unreadable_roots.iter().cloned());
+        read_only.extend(
+            policy
+                .get_readable_roots_with_cwd(cwd)
+                .into_iter()
+                .filter(|path| !policy.can_write_local_path_with_cwd(path.as_path(), cwd)),
+        );
+        for root in writable_roots.iter() {
+            read_only.extend(root.read_only_subpaths.iter().cloned());
+            read_only.extend(
+                protected_metadata_names_for_writable_root(policy, root, cwd)
+                    .iter()
+                    .map(|name| root.root.join(name)),
+            );
+        }
+        read_only.sort_unstable();
+        read_only.dedup();
+    }
+
+    // Bind the physical paths; the lowerer handles /tmp and /var aliases in exclusions.
+    let mut scratch_reads = Vec::new();
+    for path in ["/private/tmp", "/private/var/tmp"] {
+        let root = AbsolutePathBuf::from_absolute_path(path).expect("absolute scratch path");
+        if !policy.has_full_disk_read_access() {
+            scratch_reads.push(SeatbeltAccessRoot {
+                root: root.clone(),
+                excluded_subpaths: unreadable_roots.to_vec(),
+                protected_metadata_names: Vec::new(),
+            });
+        }
+        if !policy.has_full_disk_write_access() {
+            writable_roots.push(WritableRoot {
+                root,
+                read_only_subpaths: read_only.clone(),
+                protected_metadata_names: Vec::new(),
+            });
+        }
+    }
+    scratch_reads
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub struct CreateSeatbeltCommandArgsParams<'a> {
@@ -840,24 +898,38 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
 
     let unreadable_roots =
         file_system_sandbox_policy.get_unreadable_roots_with_cwd(sandbox_policy_cwd);
-    let writable_roots = file_system_sandbox_policy
+    let include_platform_defaults = file_system_sandbox_policy.include_platform_defaults();
+    let process_defaults = include_platform_defaults && profile == MacosSeatbeltProfile::Process;
+    let mut writable_roots = file_system_sandbox_policy
         .get_writable_roots_with_cwd_preserving_mutable_paths(sandbox_policy_cwd);
+    let scratch_reads = if cfg!(unix) && process_defaults {
+        add_process_scratch_roots(
+            file_system_sandbox_policy,
+            sandbox_policy_cwd,
+            &unreadable_roots,
+            &mut writable_roots,
+        )
+    } else {
+        Vec::new()
+    };
     // Protect ancestors of read-only paths so renaming a writable directory
     // cannot move its descendants outside their policy carveouts.
     let mut protected_ancestors = BTreeSet::new();
     for writable_root in &writable_roots {
         let root = normalize_path_for_sandbox(writable_root.root.as_path())
             .unwrap_or_else(|| writable_root.root.clone());
-        for protected_directory in writable_root.read_only_subpaths.iter().filter_map(|path| {
-            let normalized =
-                normalize_path_for_sandbox(path.as_path()).unwrap_or_else(|| path.clone());
-            normalized.as_path().parent().map(Path::to_path_buf)
-        }) {
-            for ancestor in protected_directory.ancestors() {
-                if !ancestor.starts_with(root.as_path()) {
-                    break;
+        for path in &writable_root.read_only_subpaths {
+            // Pin the parents of both the logical entry and its resolved target.
+            let logical = normalize_top_level_alias_for_sandbox(path.clone())?;
+            let resolved =
+                normalize_path_for_sandbox(logical.as_path()).filter(|path| path != &logical);
+            for path in std::iter::once(logical).chain(resolved) {
+                for ancestor in path.as_path().ancestors().skip(1) {
+                    if !ancestor.starts_with(root.as_path()) {
+                        break;
+                    }
+                    protected_ancestors.insert(ancestor.to_path_buf());
                 }
-                protected_ancestors.insert(ancestor.to_path_buf());
             }
         }
     }
@@ -938,6 +1010,7 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
                         protected_metadata_names: Vec::new(),
                         root,
                     })
+                    .chain(scratch_reads)
                     .collect(),
             )?;
             if policy.is_empty() {
@@ -954,9 +1027,9 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
     let network_policy =
         dynamic_network_policy_for_network(network_sandbox_policy, enforce_managed_network, &proxy);
 
-    let include_platform_defaults = file_system_sandbox_policy.include_platform_defaults();
-    let deny_read_policy =
-        build_seatbelt_unreadable_glob_policy(file_system_sandbox_policy, sandbox_policy_cwd);
+    let deny_read_policy = build_seatbelt_unreadable_glob_policy(
+        file_system_sandbox_policy.get_unreadable_globs_with_cwd(sandbox_policy_cwd),
+    );
     let mut policy_sections = vec![
         MACOS_SEATBELT_BASE_POLICY.to_string(),
         file_read_policy,
@@ -968,10 +1041,11 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
     }
     if include_platform_defaults {
         policy_sections.push(MACOS_RESTRICTED_READ_ONLY_PLATFORM_DEFAULTS.to_string());
-        if profile == MacosSeatbeltProfile::Process {
-            policy_sections.push(MACOS_PROCESS_PLATFORM_DEFAULTS.to_string());
-        }
     }
+    if process_defaults {
+        policy_sections.push("(allow file-read* (subpath \"/Applications\"))".to_string());
+    }
+    policy_sections.push("(deny mach-lookup (xpc-service-name-prefix \"\"))".to_string());
     policy_sections.push(deny_read_policy);
     // Renaming an allowed ancestor relocates its protected descendants past
     // their pathname carveouts. Keep these denies last so no broader allowance
@@ -983,6 +1057,10 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
             )
         }),
     );
+    if !file_system_sandbox_policy.has_full_disk_write_access() {
+        // Match the upstream explicit deny for mutating file-control operations.
+        policy_sections.push("(deny system-fcntl (fcntl-command 80 110))".to_string());
+    }
 
     let full_policy = policy_sections.join("\n");
 
@@ -1097,6 +1175,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn filesystem_helper_profile_does_not_inherit_process_scratch_access() {
         let cwd = std::env::current_dir().expect("cwd");
         let policy = FileSystemSandboxPolicy::read_only_full_disk();
@@ -1118,9 +1197,86 @@ mod tests {
             MacosSeatbeltProfile::FileSystemHelper,
         )
         .expect("build helper profile");
-        let scratch_rule = "(allow file-read* file-test-existence file-write* (subpath \"/tmp\"))";
+        let scratch = "-DWRITABLE_ROOT_0=/private/tmp";
+        assert!(process.iter().any(|arg| arg == scratch));
+        assert!(!helper.iter().any(|arg| arg == scratch));
+    }
 
-        assert!(process[1].contains(scratch_rule));
-        assert!(!helper[1].contains(scratch_rule));
+    #[test]
+    fn tls_trust_service_requires_ip_network_access() {
+        let proxy = proxy_policy_inputs(None, &[]);
+        let enabled =
+            dynamic_network_policy_for_network(NetworkSandboxPolicy::Enabled, false, &proxy);
+        let restricted =
+            dynamic_network_policy_for_network(NetworkSandboxPolicy::Restricted, false, &proxy);
+        assert!(enabled.contains("com.apple.TrustEvaluationAgent"));
+        assert!(!restricted.contains("com.apple.TrustEvaluationAgent"));
+    }
+
+    #[test]
+    fn global_basename_exclusions_cover_descendants_without_pinning_ancestors() {
+        let global = build_seatbelt_unreadable_glob_policy(vec!["/**/private-data".to_string()]);
+        for action in ["file-read*", "file-write*"] {
+            let prefix = format!(r#"(deny {action} (regex #""#);
+            let pattern = global
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .and_then(|line| line.strip_suffix("\"))"))
+                .expect("basename denial");
+            let regex = regex_lite::Regex::new(pattern).expect("valid denial regex");
+            assert!(regex.is_match("/project/private-data"));
+            assert!(regex.is_match("/other/private-data/child"));
+            assert!(!regex.is_match("/other/private-data-copy/child"));
+        }
+        assert!(!global.contains("file-write-unlink"));
+
+        let scoped =
+            build_seatbelt_unreadable_glob_policy(vec!["/project/**/private-data".to_string()]);
+        assert!(scoped.contains("file-write-unlink"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scratch_access_respects_protected_workspace_metadata() {
+        let workspace = tempfile::tempdir_in("/private/tmp").expect("create scratch workspace");
+        let cwd = workspace.path();
+        std::fs::create_dir(cwd.join(".aws")).expect("create metadata directory");
+        let policy = crate::ResolvedSandboxPermissions::workspace_write(
+            vec![cwd.to_path_buf()],
+            Vec::new(),
+            false,
+            true,
+        )
+        .macos_file_system_policy_for_cwd(cwd, &HashMap::new());
+        let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
+            command: [
+                "/bin/sh",
+                "-c",
+                "echo allowed > ordinary && echo denied > .aws/config",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+            file_system_sandbox_policy: &policy,
+            network_sandbox_policy: NetworkSandboxPolicy::Restricted,
+            sandbox_policy_cwd: cwd,
+            enforce_managed_network: false,
+            network: None,
+            extra_allow_unix_sockets: &[],
+        })
+        .expect("build Seatbelt arguments");
+        let output = std::process::Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run Seatbelt");
+        assert!(!output.status.success());
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("ordinary")).unwrap_or_else(|err| panic!(
+                "ordinary write failed: {err}; {}",
+                String::from_utf8_lossy(&output.stderr)
+            )),
+            "allowed\n"
+        );
+        assert!(!cwd.join(".aws/config").exists());
     }
 }
