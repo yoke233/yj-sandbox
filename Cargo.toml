@@ -1,7 +1,7 @@
 [package]
 build = "build.rs"
 name = "yj-sandbox"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Windows restricted-token and macOS Seatbelt sandbox (vendored & decoupled from openai/codex)"
@@ -17,11 +17,11 @@ name = "yj-sandbox-run"
 path = "src/bin/yj-sandbox-run/main.rs"
 
 [[bin]]
-name = "codex-windows-sandbox-setup"
+name = "yj-sandbox-setup"
 path = "src/bin/setup_main/main.rs"
 
 [[bin]]
-name = "codex-command-runner"
+name = "yj-sandbox-command-runner"
 path = "src/bin/command_runner/main.rs"
 
 [dependencies]

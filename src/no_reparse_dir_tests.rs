@@ -2,9 +2,11 @@ use std::fs;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::process::Command;
+use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 
@@ -51,6 +53,25 @@ fn creates_and_opens_plain_directory_leaf() -> Result<()> {
     let _handle = open_for_acl(&directory, DirectoryOpenDisposition::OpenExisting)?;
 
     assert!(directory.is_dir());
+    Ok(())
+}
+
+#[test]
+fn opens_drive_root_in_both_supported_spellings() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().canonicalize()?;
+    let root = directory.ancestors().last().expect("absolute drive root");
+    let root_text = root.to_str().expect("ASCII drive root");
+    let ordinary = root_text.trim_start_matches(r"\\?\");
+
+    for path in [root, Path::new(ordinary)] {
+        drop(open_directory_no_reparse(
+            path,
+            FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            DirectoryOpenDisposition::OpenExisting,
+        )?);
+    }
     Ok(())
 }
 

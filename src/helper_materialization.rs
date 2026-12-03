@@ -17,7 +17,7 @@ use crate::sandbox_bin_dir;
 
 const DEV_BUILD_VERSION_SENTINEL: &str = "0.0.0";
 pub(crate) const BIN_DIRNAME: &str = "bin";
-pub(crate) const RESOURCES_DIRNAME: &str = "codex-resources";
+pub(crate) const RESOURCES_DIRNAME: &str = "yj-sandbox-resources";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum HelperExecutable {
@@ -25,9 +25,9 @@ pub(crate) enum HelperExecutable {
 }
 
 impl HelperExecutable {
-    fn file_name(self) -> &'static str {
+    pub(crate) fn file_name(self) -> &'static str {
         match self {
-            Self::CommandRunner => "codex-command-runner.exe",
+            Self::CommandRunner => "yj-sandbox-command-runner.exe",
         }
     }
 
@@ -449,7 +449,7 @@ mod tests {
         let codex_home = tmp.path().join("codex-home");
         let source_dir = tmp.path().join("sibling-source");
         fs::create_dir_all(&source_dir).expect("create source dir");
-        let runner_source = source_dir.join("codex-command-runner.exe");
+        let runner_source = source_dir.join("yj-sandbox-command-runner.exe");
         fs::write(&runner_source, b"runner").expect("runner");
         let runner_suffix = helper_version_suffix(&runner_source).expect("runner suffix");
         let runner_destination = helper_bin_dir(&codex_home).join(materialized_file_name(
@@ -474,13 +474,15 @@ mod tests {
         let resources_dir = release_dir.join(RESOURCES_DIRNAME);
         fs::create_dir_all(&resources_dir).expect("create resources dir");
         let exe = release_dir.join("codex.exe");
-        let helper = resources_dir.join("codex-command-runner.exe");
+        let helper = resources_dir.join("yj-sandbox-command-runner.exe");
         fs::write(&exe, b"codex").expect("write exe");
         fs::write(&helper, b"runner").expect("write helper");
 
-        let resolved =
-            bundled_executable_path_for_exe(&exe, /*file_name*/ "codex-command-runner.exe")
-                .expect("helper path");
+        let resolved = bundled_executable_path_for_exe(
+            &exe,
+            /*file_name*/ "yj-sandbox-command-runner.exe",
+        )
+        .expect("helper path");
 
         assert_eq!(resolved, helper);
     }
@@ -494,13 +496,15 @@ mod tests {
         fs::create_dir_all(&bin_dir).expect("create bin dir");
         fs::create_dir_all(&resources_dir).expect("create resources dir");
         let exe = bin_dir.join("codex.exe");
-        let helper = resources_dir.join("codex-command-runner.exe");
+        let helper = resources_dir.join("yj-sandbox-command-runner.exe");
         fs::write(&exe, b"codex").expect("write exe");
         fs::write(&helper, b"runner").expect("write helper");
 
-        let resolved =
-            bundled_executable_path_for_exe(&exe, /*file_name*/ "codex-command-runner.exe")
-                .expect("helper path");
+        let resolved = bundled_executable_path_for_exe(
+            &exe,
+            /*file_name*/ "yj-sandbox-command-runner.exe",
+        )
+        .expect("helper path");
 
         assert_eq!(resolved, helper);
     }
@@ -516,7 +520,7 @@ mod tests {
         fs::create_dir_all(&resources_dir).expect("create resources dir");
         fs::create_dir_all(&install_dir).expect("create install dir");
         fs::write(bin_dir.join("codex.exe"), b"codex").expect("write exe");
-        let helper = resources_dir.join("codex-windows-sandbox-setup.exe");
+        let helper = resources_dir.join("yj-sandbox-setup.exe");
         fs::write(&helper, b"setup").expect("write helper");
 
         let junction = install_dir.join(BIN_DIRNAME);
@@ -531,7 +535,7 @@ mod tests {
         assert_eq!(
             bundled_executable_path_for_exe(
                 &junction.join("codex.exe"),
-                /*file_name*/ "codex-windows-sandbox-setup.exe"
+                /*file_name*/ "yj-sandbox-setup.exe"
             ),
             Some(dunce::canonicalize(&helper).expect("canonical helper"))
         );
@@ -547,15 +551,17 @@ mod tests {
         fs::create_dir_all(&package_resources_dir).expect("create package resources dir");
         fs::create_dir_all(&bin_resources_dir).expect("create bin resources dir");
         let exe = bin_dir.join("codex.exe");
-        let package_helper = package_resources_dir.join("codex-command-runner.exe");
-        let bin_helper = bin_resources_dir.join("codex-command-runner.exe");
+        let package_helper = package_resources_dir.join("yj-sandbox-command-runner.exe");
+        let bin_helper = bin_resources_dir.join("yj-sandbox-command-runner.exe");
         fs::write(&exe, b"codex").expect("write exe");
         fs::write(&package_helper, b"package runner").expect("write package helper");
         fs::write(&bin_helper, b"bin runner").expect("write bin helper");
 
-        let resolved =
-            bundled_executable_path_for_exe(&exe, /*file_name*/ "codex-command-runner.exe")
-                .expect("helper path");
+        let resolved = bundled_executable_path_for_exe(
+            &exe,
+            /*file_name*/ "yj-sandbox-command-runner.exe",
+        )
+        .expect("helper path");
 
         assert_eq!(resolved, package_helper);
     }
@@ -567,15 +573,17 @@ mod tests {
         let resources_dir = release_dir.join(RESOURCES_DIRNAME);
         fs::create_dir_all(&resources_dir).expect("create resources dir");
         let exe = release_dir.join("codex.exe");
-        let sibling_helper = release_dir.join("codex-command-runner.exe");
-        let resource_helper = resources_dir.join("codex-command-runner.exe");
+        let sibling_helper = release_dir.join("yj-sandbox-command-runner.exe");
+        let resource_helper = resources_dir.join("yj-sandbox-command-runner.exe");
         fs::write(&exe, b"codex").expect("write exe");
         fs::write(&sibling_helper, b"sibling runner").expect("write sibling helper");
         fs::write(&resource_helper, b"resource runner").expect("write resource helper");
 
-        let resolved =
-            bundled_executable_path_for_exe(&exe, /*file_name*/ "codex-command-runner.exe")
-                .expect("helper path");
+        let resolved = bundled_executable_path_for_exe(
+            &exe,
+            /*file_name*/ "yj-sandbox-command-runner.exe",
+        )
+        .expect("helper path");
 
         assert_eq!(resolved, sibling_helper);
     }
@@ -598,6 +606,6 @@ mod tests {
     fn materialized_file_name_adds_suffix_before_extension() {
         let file_name = materialized_file_name(HelperExecutable::CommandRunner, "test-suffix");
 
-        assert_eq!(file_name, "codex-command-runner-test-suffix.exe");
+        assert_eq!(file_name, "yj-sandbox-command-runner-test-suffix.exe");
     }
 }

@@ -57,6 +57,28 @@ macOS now includes writable-root alias validation, literal-versus-subpath bindin
 
 The recorded vendor baseline remains `5d89ab65dc9d4d0c55796c11df112b54157922b4`: this was a selective semantic port, not a complete subtree sync. `NOTICE` and the manifest baseline therefore remain unchanged.
 
+### 2026-12-03
+
+The standalone Windows setup includes Codex's
+[Windows 10 directory-open fix](https://github.com/openai/codex/pull/47672)
+and [sandbox-account password fix](https://github.com/openai/codex/pull/62094).
+Setup resolves drive letters without traversing filesystem reparse points.
+Generated account passwords include all four character classes.
+
+Both Codex Windows backends include
+[token-group validation](https://github.com/openai/codex/pull/45182),
+[logon-session default ACLs](https://github.com/openai/codex/pull/47361),
+[mandatory private desktops](https://github.com/openai/codex/pull/46554), and
+[console-free pipe launches](https://github.com/openai/codex/pull/49308).
+Pipe and ConPTY launches share the upstream
+[`cmd /c` script quoting fix](https://github.com/openai/codex/pull/60624).
+Standalone capture and elevated runners keep their desktop handles for the
+command lifetime; they do not share a desktop cache.
+
+The global vendor baseline is unchanged. Before applying verbatim changes,
+reconcile the baseline checks for files added or selectively ported after that
+baseline, and review the Windows setup paths moved upstream.
+
 ## Sync boundaries
 
 ### Verbatim
@@ -105,9 +127,8 @@ held by those descendants. See
 
 `src/gemini.rs` is not vendored from Codex and must never be overwritten by the
 Codex sync tool. It is an isolated Rust port of Gemini CLI's current-user Low
-Integrity token and writable-root labeling flow. `windows.sandbox="gemini"` is
-the standalone default; explicit `unelevated` and `elevated` continue to select
-the upstream-compatible paths.
+Integrity token and writable-root labeling flow. `windows.sandbox="gemini"`
+selects it explicitly. An unset Windows backend selects `unelevated`.
 
 ### Intentionally omitted
 
@@ -189,6 +210,6 @@ The Windows release archive must contain:
 
 ```text
 bin/yj-sandbox-run.exe
-codex-resources/codex-command-runner.exe
-codex-resources/codex-windows-sandbox-setup.exe
+yj-sandbox-resources/yj-sandbox-command-runner.exe
+yj-sandbox-resources/yj-sandbox-setup.exe
 ```

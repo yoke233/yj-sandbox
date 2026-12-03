@@ -1,6 +1,7 @@
 use crate::winutil::to_wide;
 use anyhow::Result;
 use anyhow::anyhow;
+use anyhow::ensure;
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
@@ -31,6 +32,7 @@ use windows_sys::Win32::Security::TOKEN_ADJUST_PRIVILEGES;
 use windows_sys::Win32::Security::TOKEN_ADJUST_SESSIONID;
 use windows_sys::Win32::Security::TOKEN_ASSIGN_PRIMARY;
 use windows_sys::Win32::Security::TOKEN_DUPLICATE;
+use windows_sys::Win32::Security::TOKEN_GROUPS;
 use windows_sys::Win32::Security::TOKEN_PRIVILEGES;
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Security::TOKEN_USER;
@@ -51,27 +53,30 @@ struct TokenDefaultDaclInfo {
     default_dacl: *mut ACL,
 }
 
-/// Sets a permissive default DACL so sandboxed processes can create pipes/IPC objects
-/// without hitting ACCESS_DENIED when PowerShell builds pipelines.
-unsafe fn set_default_dacl(h_token: HANDLE, sids: &[*mut c_void]) -> Result<()> {
-    if sids.is_empty() {
-        return Ok(());
-    }
-    let entries: Vec<EXPLICIT_ACCESS_W> = sids
-        .iter()
-        .map(|sid| EXPLICIT_ACCESS_W {
-            grfAccessPermissions: GENERIC_ALL,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: 0,
-            Trustee: TRUSTEE_W {
-                pMultipleTrustee: std::ptr::null_mut(),
-                MultipleTrusteeOperation: 0,
-                TrusteeForm: TRUSTEE_IS_SID,
-                TrusteeType: TRUSTEE_IS_UNKNOWN,
-                ptstrName: *sid as *mut u16,
-            },
-        })
-        .collect();
+/// Keep child-process and IPC access within the runner's logon session.
+unsafe fn set_default_dacl(h_token: HANDLE, logon_sid: *mut c_void) -> Result<()> {
+    let owner_rights = LocalSid::from_string("S-1-3-4")?;
+    // Suppress the shared owner's implicit WRITE_DAC grant. The creating
+    // logon still receives full access through its explicit ACE.
+    let entries = [
+        (logon_sid, GENERIC_ALL),
+        (
+            owner_rights.as_ptr(),
+            windows_sys::Win32::Storage::FileSystem::READ_CONTROL,
+        ),
+    ]
+    .map(|(sid, access)| EXPLICIT_ACCESS_W {
+        grfAccessPermissions: access,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: 0,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid as *mut u16,
+        },
+    });
     let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
     let res = SetEntriesInAclW(
         entries.len() as u32,
@@ -191,47 +196,80 @@ pub unsafe fn get_current_token_for_restriction() -> Result<HANDLE> {
     Ok(h)
 }
 
-pub unsafe fn get_logon_sid_bytes(h_token: HANDLE) -> Result<Vec<u8>> {
-    unsafe fn scan_token_groups_for_logon(h: HANDLE) -> Option<Vec<u8>> {
-        let mut needed: u32 = 0;
-        GetTokenInformation(h, TokenGroups, std::ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
-            return None;
-        }
-        let mut buf: Vec<u8> = vec![0u8; needed as usize];
-        let ok = GetTokenInformation(
-            h,
+unsafe fn query_token_groups(token: HANDLE, max_bytes: u32) -> Result<Vec<u8>> {
+    let mut needed = 0;
+    GetTokenInformation(token, TokenGroups, std::ptr::null_mut(), 0, &mut needed);
+    ensure!(
+        needed > 0 && needed <= max_bytes,
+        "invalid token group size"
+    );
+    let mut buffer = vec![0u8; needed as usize];
+    ensure!(
+        GetTokenInformation(
+            token,
             TokenGroups,
-            buf.as_mut_ptr() as *mut c_void,
+            buffer.as_mut_ptr().cast(),
             needed,
             &mut needed,
+        ) != 0,
+        "GetTokenInformation(TokenGroups) failed: {}",
+        GetLastError()
+    );
+    ensure!(
+        needed as usize <= buffer.len(),
+        "invalid token group result size"
+    );
+    buffer.truncate(needed as usize);
+    Ok(buffer)
+}
+
+fn visit_token_groups<'a>(buffer: &'a [u8], mut visit: impl FnMut(&'a [u8], u32)) -> Result<()> {
+    let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    let stride = std::mem::size_of::<SID_AND_ATTRIBUTES>();
+    ensure!(buffer.len() >= offset, "truncated token group header");
+    let count = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<u32>()) } as usize;
+    ensure!(
+        count <= (buffer.len() - offset) / stride,
+        "truncated token groups"
+    );
+    for index in 0..count {
+        let entry = unsafe {
+            std::ptr::read_unaligned(
+                buffer
+                    .as_ptr()
+                    .add(offset + index * stride)
+                    .cast::<SID_AND_ATTRIBUTES>(),
+            )
+        };
+        let sid_offset = (entry.Sid as usize).wrapping_sub(buffer.as_ptr() as usize);
+        // Bound the whole header before reading its revision or subauthority count.
+        ensure!(
+            sid_offset <= buffer.len() && buffer.len() - sid_offset >= 8,
+            "invalid token group SID pointer"
         );
-        if ok == 0 || (needed as usize) < std::mem::size_of::<u32>() {
-            return None;
-        }
-        let group_count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
-        // TOKEN_GROUPS layout is: DWORD GroupCount; SID_AND_ATTRIBUTES Groups[];
-        // On 64-bit, Groups is aligned to pointer alignment after 4-byte GroupCount.
-        let after_count = unsafe { buf.as_ptr().add(std::mem::size_of::<u32>()) } as usize;
-        let align = std::mem::align_of::<SID_AND_ATTRIBUTES>();
-        let aligned = (after_count + (align - 1)) & !(align - 1);
-        let groups_ptr = aligned as *const SID_AND_ATTRIBUTES;
-        for i in 0..group_count {
-            let entry: SID_AND_ATTRIBUTES = std::ptr::read_unaligned(groups_ptr.add(i));
-            if (entry.Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID {
-                let sid = entry.Sid;
-                let sid_len = GetLengthSid(sid);
-                if sid_len == 0 {
-                    return None;
-                }
-                let mut out = vec![0u8; sid_len as usize];
-                if CopySid(sid_len, out.as_mut_ptr() as *mut c_void, sid) == 0 {
-                    return None;
-                }
-                return Some(out);
+        ensure!(buffer[sid_offset] == 1, "invalid token group SID revision");
+        let sid_len = 8 + usize::from(buffer[sid_offset + 1]) * 4;
+        ensure!(
+            sid_len <= 68 && sid_len <= buffer.len() - sid_offset,
+            "invalid token group SID size"
+        );
+        // Revision 1 and at most 15 bounded subauthorities fully define a valid SID.
+        visit(&buffer[sid_offset..sid_offset + sid_len], entry.Attributes);
+    }
+    Ok(())
+}
+
+pub unsafe fn get_logon_sid_bytes(h_token: HANDLE) -> Result<Vec<u8>> {
+    unsafe fn scan_token_groups_for_logon(h: HANDLE) -> Option<Vec<u8>> {
+        let buffer = query_token_groups(h, u32::MAX).ok()?;
+        let mut logon = None;
+        visit_token_groups(&buffer, |sid, attributes| {
+            if logon.is_none() && attributes & SE_GROUP_LOGON_ID == SE_GROUP_LOGON_ID {
+                logon = Some(sid);
             }
-        }
-        None
+        })
+        .ok()?;
+        logon.map(<[u8]>::to_vec)
     }
 
     if let Some(v) = scan_token_groups_for_logon(h_token) {
@@ -239,37 +277,25 @@ pub unsafe fn get_logon_sid_bytes(h_token: HANDLE) -> Result<Vec<u8>> {
     }
 
     #[repr(C)]
-    struct TOKEN_LINKED_TOKEN {
+    struct TokenLinkedToken {
         linked_token: HANDLE,
     }
-    const TOKEN_LINKED_TOKEN_CLASS: i32 = 19; // TokenLinkedToken
-    let mut ln_needed: u32 = 0;
-    GetTokenInformation(
+    const TOKEN_LINKED_TOKEN_CLASS: i32 = 19;
+    let mut linked = TokenLinkedToken { linked_token: 0 };
+    let mut needed = 0;
+    if GetTokenInformation(
         h_token,
         TOKEN_LINKED_TOKEN_CLASS,
-        std::ptr::null_mut(),
-        0,
-        &mut ln_needed,
-    );
-    if ln_needed >= std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32 {
-        let mut ln_buf: Vec<u8> = vec![0u8; ln_needed as usize];
-        let ok = GetTokenInformation(
-            h_token,
-            TOKEN_LINKED_TOKEN_CLASS,
-            ln_buf.as_mut_ptr() as *mut c_void,
-            ln_needed,
-            &mut ln_needed,
-        );
-        if ok != 0 {
-            let lt: TOKEN_LINKED_TOKEN =
-                std::ptr::read_unaligned(ln_buf.as_ptr() as *const TOKEN_LINKED_TOKEN);
-            if lt.linked_token != 0 {
-                let res = scan_token_groups_for_logon(lt.linked_token);
-                CloseHandle(lt.linked_token);
-                if let Some(v) = res {
-                    return Ok(v);
-                }
-            }
+        (&mut linked as *mut TokenLinkedToken).cast(),
+        std::mem::size_of::<TokenLinkedToken>() as u32,
+        &mut needed,
+    ) != 0
+        && linked.linked_token != 0
+    {
+        let res = scan_token_groups_for_logon(linked.linked_token);
+        CloseHandle(linked.linked_token);
+        if let Some(v) = res {
+            return Ok(v);
         }
     }
 
@@ -492,19 +518,20 @@ unsafe fn create_token_with_caps_from(
     if ok == 0 {
         return Err(anyhow!("CreateRestrictedToken failed: {}", GetLastError()));
     }
-
-    // Additional restricting SIDs are identity markers, not capabilities. Deliberately exclude
-    // them from the default DACL so possessing a route identity cannot grant object access.
-    let mut dacl_sids: Vec<*mut c_void> = Vec::with_capacity(psid_capabilities.len() + 2);
-    dacl_sids.push(psid_logon);
-    dacl_sids.push(psid_everyone);
-    dacl_sids.extend_from_slice(psid_capabilities);
-    set_default_dacl(new_token, &dacl_sids)?;
-
-    enable_single_privilege(new_token, "SeChangeNotifyPrivilege")?;
+    // Shared filesystem and route capabilities must not grant object access.
+    if let Err(error) = set_default_dacl(new_token, psid_logon)
+        .and_then(|()| enable_single_privilege(new_token, "SeChangeNotifyPrivilege"))
+    {
+        CloseHandle(new_token);
+        return Err(error);
+    }
     Ok(new_token)
 }
 
 #[cfg(test)]
 #[path = "token_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "token_groups_tests.rs"]
+mod token_groups_tests;

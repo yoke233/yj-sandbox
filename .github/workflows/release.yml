@@ -83,22 +83,30 @@ jobs:
             $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           }
           $dist = Join-Path $PWD "dist"
+          $stagingDir = Join-Path ([IO.Path]::GetTempPath()) ("yj-sandbox-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
 
           function Package-One([string]$arch, [string]$targetDir) {
             $packageName = "yj-sandbox-v$version-windows-$arch"
-            $packageDir = Join-Path $dist $packageName
+            $packageDir = Join-Path $stagingDir $packageName
             $binDir = Join-Path $packageDir "bin"
-            $resourcesDir = Join-Path $packageDir "codex-resources"
+            $resourcesDir = Join-Path $packageDir "yj-sandbox-resources"
             New-Item -ItemType Directory -Path $binDir,$resourcesDir -Force | Out-Null
             Copy-Item (Join-Path $targetDir "$env:BIN_NAME.exe") $binDir
-            Copy-Item (Join-Path $targetDir "codex-command-runner.exe") $resourcesDir
-            Copy-Item (Join-Path $targetDir "codex-windows-sandbox-setup.exe") $resourcesDir
+            Copy-Item (Join-Path $targetDir "yj-sandbox-command-runner.exe") $resourcesDir
+            Copy-Item (Join-Path $targetDir "yj-sandbox-setup.exe") $resourcesDir
             Copy-Item README.md,LICENSE,NOTICE $packageDir
             Compress-Archive -LiteralPath $packageDir -DestinationPath "$dist/$packageName.zip" -Force
           }
 
-          Package-One "x86_64" "target/release"
-          Package-One "aarch64" "target/aarch64-pc-windows-msvc/release"
+          try {
+            Package-One "x86_64" "target/release"
+            Package-One "aarch64" "target/aarch64-pc-windows-msvc/release"
+          } finally {
+            if (Test-Path -LiteralPath $stagingDir) {
+              Remove-Item -LiteralPath $stagingDir -Recurse -Force
+            }
+          }
 
       - uses: actions/upload-artifact@v4
         with:

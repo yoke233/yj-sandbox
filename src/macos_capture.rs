@@ -220,8 +220,7 @@ fn spawn_reader<R: Read + Send + 'static>(
 
 /// Run `command` to completion under macOS Seatbelt (`sandbox-exec`).
 ///
-/// The public signature matches the Windows backend. `state_dir` and
-/// `use_private_desktop` are Windows-only knobs and are ignored here.
+/// The public signature matches the Windows backend. macOS ignores `state_dir`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_sandbox_capture(
     permissions: &ResolvedWindowsSandboxPermissions,
@@ -231,7 +230,6 @@ pub fn run_sandbox_capture(
     env_map: HashMap<String, String>,
     timeout_ms: Option<u64>,
     cancellation: Option<WindowsSandboxCancellationToken>,
-    _use_private_desktop: bool,
     stream_output: bool,
 ) -> Result<CaptureResult> {
     if command.is_empty() {

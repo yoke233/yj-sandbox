@@ -15,7 +15,6 @@ pub fn run_sandbox_capture(
     _env_map: HashMap<String, String>,
     _timeout_ms: Option<u64>,
     _cancellation: Option<WindowsSandboxCancellationToken>,
-    _use_private_desktop: bool,
     _stream_output: bool,
 ) -> Result<CaptureResult> {
     bail!("sandbox capture is only available on Windows and macOS")

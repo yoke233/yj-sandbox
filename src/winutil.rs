@@ -80,6 +80,20 @@ pub fn quote_windows_arg(arg: &str) -> String {
 /// Build a Windows command line for CreateProcess-style APIs.
 #[cfg(target_os = "windows")]
 pub fn argv_to_command_line(argv: &[String]) -> String {
+    if let [program, switch, script] = argv {
+        let is_cmd = program.rsplit(['/', '\\']).next().is_some_and(|name| {
+            name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
+        });
+        if is_cmd
+            && switch.eq_ignore_ascii_case("/c")
+            && !program.contains(['"', '\0'])
+            && !script.contains('\0')
+        {
+            // The script is shell syntax, not a CRT argument. /s strips only
+            // this outer quote pair and leaves the script's quotes intact.
+            return format!(r#""{program}" /s /c "{script}""#);
+        }
+    }
     argv.iter()
         .map(|arg| quote_windows_arg(arg))
         .collect::<Vec<_>>()
@@ -296,7 +310,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn argv_to_command_line_quotes_each_argument_independently() {
+    fn argv_to_command_line_preserves_quoted_executable_in_cmd_script() {
         let argv = vec![
             "cmd.exe".to_string(),
             "/c".to_string(),
@@ -306,7 +320,7 @@ mod tests {
 
         assert_eq!(
             argv_to_command_line(&argv),
-            "cmd.exe /c \"\\\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\\\" -NoProfile -EncodedCommand abc==\""
+            r#""cmd.exe" /s /c ""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -EncodedCommand abc==""#
         );
     }
 
@@ -322,5 +336,103 @@ mod tests {
             argv_to_command_line(&argv),
             "pwsh.exe -Command \"Write-Output \\\"hello world\\\"\""
         );
+    }
+
+    #[test]
+    fn argv_to_command_line_matches_cmd_names_and_switch_case_insensitively() {
+        for program in [
+            "cmd",
+            "CMD.EXE",
+            r"C:\Windows\System32\CMD.EXE",
+            "C:/Windows/cmd",
+        ] {
+            let argv = [program, "/C", r#"type "C:\New folder\long name.txt""#].map(str::to_owned);
+            assert_eq!(
+                argv_to_command_line(&argv),
+                format!(r#""{program}" /s /c "type "C:\New folder\long name.txt"""#)
+            );
+        }
+    }
+
+    #[test]
+    fn argv_to_command_line_keeps_crt_serialization_for_nonmatching_invocations() {
+        let cases: &[(&[&str], &str)] = &[
+            (&[], ""),
+            (&["cmd.exe", "/c"], "cmd.exe /c"),
+            (
+                &["cmd.exe", "/d", "/c", "echo hello"],
+                r#"cmd.exe /d /c "echo hello""#,
+            ),
+            (
+                &["cmd.exe", "/s", "/c", "echo hello"],
+                r#"cmd.exe /s /c "echo hello""#,
+            ),
+            (
+                &["cmd.exe", "/k", "echo hello"],
+                r#"cmd.exe /k "echo hello""#,
+            ),
+            (
+                &["cmd.exe", "/c", "echo", "hello world"],
+                r#"cmd.exe /c echo "hello world""#,
+            ),
+            (
+                &["notcmd.exe", "/c", "echo hello"],
+                r#"notcmd.exe /c "echo hello""#,
+            ),
+            (
+                &["bad\"/cmd.exe", "/c", "echo hello"],
+                r#""bad\"/cmd.exe" /c "echo hello""#,
+            ),
+            (
+                &["bad\0/cmd.exe", "/c", "echo hello"],
+                "bad\0/cmd.exe /c \"echo hello\"",
+            ),
+            (&["cmd.exe", "/c", "echo\0hello"], "cmd.exe /c echo\0hello"),
+        ];
+        for (args, expected) in cases {
+            let argv: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            assert_eq!(argv_to_command_line(&argv), *expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn argv_to_command_line_executes_cmd_scripts_with_quoted_paths() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let dir = tempfile::Builder::new()
+            .prefix("cmd script quotes ")
+            .tempdir()
+            .expect("create temp directory with spaces");
+        let input = dir.path().join("input file.txt");
+        std::fs::write(&input, "quoted path content\r\n").expect("write input");
+        let batch = dir.path().join("echo argument.cmd");
+        std::fs::write(&batch, "@echo off\r\necho %~1\r\n").expect("write batch script");
+
+        let cases = [
+            (
+                format!(r#"type "{}""#, input.display()),
+                "quoted path content\r\n",
+            ),
+            (
+                format!(r#""{}" "hello world""#, batch.display()),
+                "hello world\r\n",
+            ),
+        ];
+        for (script, expected) in cases {
+            let argv = ["cmd.exe".to_owned(), "/c".to_owned(), script];
+            let command_line = argv_to_command_line(&argv);
+            let (_, raw_args) = command_line.split_once(' ').expect("command arguments");
+            let output = Command::new("cmd.exe")
+                .raw_arg(raw_args)
+                .output()
+                .expect("run cmd script");
+            assert!(
+                output.status.success(),
+                "{command_line}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        }
     }
 }

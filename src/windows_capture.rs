@@ -40,7 +40,7 @@ enum WaitOutcome {
 #[derive(Clone, Copy)]
 enum UnelevatedBackend {
     CodexRestrictedToken,
-    GeminiLowIntegrity,
+    GeminiLowIntegrity { use_private_desktop: bool },
 }
 
 fn wait_for_process(
@@ -87,6 +87,7 @@ fn wait_for_process(
 /// `state_dir` holds the persisted capability-SID map and rolling logs (the
 /// equivalent of Codex's `$CODEX_HOME`). `permissions` describes the writable
 /// roots and network policy; reads are always unrestricted in this backend.
+/// Uses a private desktop and runs the child without a console window.
 ///
 /// The child is placed in a kill-on-close job object, so the entire
 /// sandboxed process tree is terminated when this function returns or when
@@ -102,7 +103,6 @@ pub fn run_sandbox_capture(
     env_map: HashMap<String, String>,
     timeout_ms: Option<u64>,
     cancellation: Option<WindowsSandboxCancellationToken>,
-    use_private_desktop: bool,
     stream_output: bool,
 ) -> Result<CaptureResult> {
     run_sandbox_capture_impl(
@@ -113,7 +113,6 @@ pub fn run_sandbox_capture(
         env_map,
         timeout_ms,
         cancellation,
-        use_private_desktop,
         stream_output,
         UnelevatedBackend::CodexRestrictedToken,
     )
@@ -142,9 +141,10 @@ pub fn run_gemini_sandbox_capture(
         env_map,
         timeout_ms,
         cancellation,
-        use_private_desktop,
         stream_output,
-        UnelevatedBackend::GeminiLowIntegrity,
+        UnelevatedBackend::GeminiLowIntegrity {
+            use_private_desktop,
+        },
     )
 }
 
@@ -157,7 +157,6 @@ fn run_sandbox_capture_impl(
     mut env_map: HashMap<String, String>,
     timeout_ms: Option<u64>,
     cancellation: Option<WindowsSandboxCancellationToken>,
-    use_private_desktop: bool,
     stream_output: bool,
     backend: UnelevatedBackend,
 ) -> Result<CaptureResult> {
@@ -174,7 +173,7 @@ fn run_sandbox_capture_impl(
             &command,
             options,
         ),
-        UnelevatedBackend::GeminiLowIntegrity => prepare_gemini_spawn_context(
+        UnelevatedBackend::GeminiLowIntegrity { .. } => prepare_gemini_spawn_context(
             permissions,
             state_dir,
             cwd,
@@ -218,7 +217,7 @@ fn run_sandbox_capture_impl(
             )?;
             security.h_token
         }
-        UnelevatedBackend::GeminiLowIntegrity => {
+        UnelevatedBackend::GeminiLowIntegrity { .. } => {
             let writable_roots =
                 compute_allow_paths_for_permissions(&permissions, &current_dir, &env_map).allow;
             let non_propagating_roots = windows_temp_env_roots(&env_map);
@@ -226,6 +225,12 @@ fn run_sandbox_capture_impl(
         }
     };
 
+    let (console_mode, use_private_desktop) = match backend {
+        UnelevatedBackend::CodexRestrictedToken => (ConsoleMode::NoWindow, true),
+        UnelevatedBackend::GeminiLowIntegrity {
+            use_private_desktop,
+        } => (ConsoleMode::Inherit, use_private_desktop),
+    };
     let spawn_result = spawn_process_with_pipes(
         h_token,
         &command,
@@ -233,7 +238,7 @@ fn run_sandbox_capture_impl(
         &env_map,
         StdinMode::Closed,
         StderrMode::Separate,
-        ConsoleMode::Inherit,
+        console_mode,
         use_private_desktop,
         logs_base_dir,
     );

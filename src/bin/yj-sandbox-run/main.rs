@@ -210,7 +210,7 @@ fn resolve_windows_sandbox_level(
             value = Some(parsed);
         }
     }
-    match value.as_deref().unwrap_or("gemini") {
+    match value.as_deref().unwrap_or("unelevated") {
         "unelevated" => Ok(WindowsSandboxLevel::RestrictedToken),
         "gemini" => Ok(WindowsSandboxLevel::Gemini),
         "elevated" => Ok(WindowsSandboxLevel::Elevated),
@@ -684,7 +684,6 @@ fn run() -> Result<i32, String> {
                 cancellation: None,
                 stream_output: true,
                 capture_output: false,
-                use_private_desktop: false,
                 proxy_enforced: false,
                 network_proxy_restricting_sid: None,
                 read_roots_override: None,
@@ -729,7 +728,6 @@ fn run() -> Result<i32, String> {
             env_map,
             None,
             None,
-            false,
             true,
         ),
         WindowsSandboxLevel::Elevated => unreachable!("elevated returned above"),
@@ -747,7 +745,6 @@ fn run() -> Result<i32, String> {
             env_map,
             None,
             cancellation,
-            false,
             true,
         )
     }
@@ -762,7 +759,6 @@ fn run() -> Result<i32, String> {
         env_map,
         None,
         None,
-        false,
         true,
     )
     .map_err(|err| format!("sandbox run failed: {err:#}"))?;
@@ -870,13 +866,13 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_gemini_backend() {
+    fn defaults_to_unelevated_backend() {
         let home = tempfile::tempdir().expect("tempdir");
         let command = WindowsCommand::try_parse_from(["yj-sandbox-run", "cmd.exe", "/c", "ver"])
             .expect("parse");
         assert_eq!(
             resolve_windows_sandbox_level(&command, home.path()).expect("resolve"),
-            WindowsSandboxLevel::Gemini
+            WindowsSandboxLevel::RestrictedToken
         );
     }
 

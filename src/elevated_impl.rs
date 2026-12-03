@@ -14,7 +14,6 @@ pub struct ElevatedSandboxCaptureRequest<'a> {
     pub stream_output: bool,
     /// Retain output bytes in the returned [`crate::CaptureResult`].
     pub capture_output: bool,
-    pub use_private_desktop: bool,
     pub proxy_enforced: bool,
     pub network_proxy_restricting_sid: Option<String>,
     pub read_roots_override: Option<&'a [PathBuf]>,
@@ -109,7 +108,6 @@ mod windows_impl {
             cancellation,
             stream_output,
             capture_output,
-            use_private_desktop,
             proxy_enforced,
             network_proxy_restricting_sid,
             read_roots_override,
@@ -185,7 +183,6 @@ mod windows_impl {
                 timeout_ms,
                 tty: false,
                 stdin_open: false,
-                use_private_desktop,
             };
             let transport = retry_runner_spawn_once(
                 sandbox_creds,

@@ -3,11 +3,10 @@
 A standalone Rust sandbox runner derived from the sandbox implementation in
 [`openai/codex`](https://github.com/openai/codex) (Apache-2.0).
 
-- **Windows** keeps both Codex backends and adds a lightweight `gemini` backend.
-  `unelevated` uses Codex's current-user restricted token; `elevated` uses
-  dedicated sandbox accounts, deny-read ACLs, Windows Filtering Platform rules,
-  and the Codex setup/command-runner helpers. `gemini` uses the current user at
-  Low Integrity and is the standalone default.
+- **Windows** defaults to `unelevated`, Codex's current-user restricted-token
+  backend. `elevated` uses dedicated sandbox accounts, deny-read ACLs, Windows
+  Filtering Platform rules, and Codex setup and command-runner helpers.
+  `gemini` is opt-in and uses the current user at Low Integrity.
 - **macOS** uses Seatbelt through `/usr/bin/sandbox-exec`.
 
 The Windows source layout, helper names, setup protocol, upstream backend
@@ -20,9 +19,12 @@ See [`SYNCING.md`](./SYNCING.md) and [`NOTICE`](./NOTICE).
 
 | Backend | Writes | Reads | Network | Setup |
 |---|---|---|---|---|
-| `gemini` (default) | Low Integrity labels on every resolved writable root | Full disk | Direct/inherited | None |
-| `unelevated` | Restricted-token + capability ACLs | Full disk | Environment-based soft block | None |
+| `unelevated` (default) | Restricted-token + capability ACLs | Full disk | Environment-based soft block | None |
+| `gemini` | Low Integrity labels on every resolved writable root | Full disk | Direct/inherited | None |
 | `elevated` | Dedicated sandbox identity + ACLs | Supports deny-read policy | WFP/firewall rules | Administrator setup once |
+
+Both Codex backends use a private desktop and run pipe-backed commands without
+a console window.
 
 `gemini` follows Gemini CLI's narrow Windows contract: it calls
 `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)`, lowers the token to Low
@@ -49,24 +51,23 @@ Schannel path as of 2026-09-04 (`openai/codex#17459` is still open); see
 
 ## Windows package layout
 
-The release layout follows upstream Codex. Windows has three executable roles,
-but only the main CLI belongs on `PATH`:
+Place only the main CLI on `PATH`. Keep the helpers in the package directory:
 
 ```text
-yj-sandbox-v0.6.1-windows-x86_64/
+yj-sandbox-v0.7.0-windows-x86_64/
 ├── bin/
 │   └── yj-sandbox-run.exe
-└── codex-resources/
-    ├── codex-command-runner.exe
-    └── codex-windows-sandbox-setup.exe
+└── yj-sandbox-resources/
+    ├── yj-sandbox-command-runner.exe
+    └── yj-sandbox-setup.exe
 ```
 
 Releases publish this layout for both `windows-x86_64` and `windows-aarch64`.
 
-The main process locates helpers next to the package and copies the command
-runner into the versioned sandbox state directory when needed. The helpers are
-separate binaries, so their code does not inflate `yj-sandbox-run.exe`; the
-Windows archive is larger because it contains all three files.
+`yj-sandbox-command-runner.exe` launches and manages restricted processes for
+`elevated`. The CLI copies it to a versioned name in the sandbox state directory.
+`yj-sandbox-setup.exe` provisions the elevated backend. `unelevated` and `gemini`
+do not use these helpers.
 
 ## CLI
 
@@ -89,9 +90,9 @@ yj-sandbox-run [OPTIONS] [COMMAND]...
 
 This standalone build exposes the two upstream built-in managed profiles:
 `:workspace` (default) and `:read-only`. Backend selection uses the upstream
-configuration key. `elevated` and `unelevated` retain their upstream meanings;
-`gemini` is the local default. Like Codex, `--add-dir` extends a writable
-workspace profile and is ignored with a warning for `:read-only`.
+configuration key. `unelevated` is the default when no backend is configured.
+Like Codex, `--add-dir` extends a writable workspace profile and is ignored
+with a warning for `:read-only`.
 
 Named permission profiles and Codex's managed-requirements loader are not linked
 into this standalone crate. `--include-managed-config`, non-built-in permission
@@ -99,7 +100,7 @@ profiles, and `-c` keys other than `windows.sandbox` therefore fail explicitly
 instead of being silently ignored.
 
 ```powershell
-# Gemini-compatible Low Integrity backend (default)
+# Default unelevated restricted-token backend
 & .\bin\yj-sandbox-run.exe `
   -P :workspace -C C:\work\app -- cmd.exe /c "npm test"
 
@@ -110,14 +111,14 @@ instead of being silently ignored.
   --add-dir D:\output `
   -- cmd.exe /c "npm test"
 
-# Upstream-compatible unelevated restricted-token backend
-& .\bin\yj-sandbox-run.exe `
-  -c 'windows.sandbox="unelevated"' `
-  -P :workspace -C C:\work\app -- cmd.exe /c "npm test"
-
 # Elevated backend after setup
 & .\bin\yj-sandbox-run.exe `
   -c 'windows.sandbox="elevated"' `
+  -P :workspace -C C:\work\app -- cmd.exe /c "npm test"
+
+# Gemini-compatible Low Integrity backend (opt-in)
+& .\bin\yj-sandbox-run.exe `
+  -c 'windows.sandbox="gemini"' `
   -P :workspace -C C:\work\app -- cmd.exe /c "npm test"
 ```
 
@@ -126,7 +127,7 @@ The same value may be stored in `$CODEX_HOME/config.toml` (or
 
 ```toml
 [windows]
-sandbox = "gemini" # or "unelevated" / "elevated"
+sandbox = "unelevated" # or "elevated" / "gemini"
 ```
 
 `-p NAME` layers `$CODEX_HOME/NAME.config.toml` over the base file for backend
@@ -157,7 +158,7 @@ building or testing the crate does not execute setup.
 
 ## Library
 
-The existing standalone capture API remains available:
+Use `run_sandbox_capture` for the default Windows backend or macOS Seatbelt:
 
 ```rust
 use yj_sandbox::{ResolvedSandboxPermissions, run_sandbox_capture};
@@ -177,13 +178,19 @@ let result = run_sandbox_capture(
     None,
     None,
     false,
-    false,
 )?;
 ```
 
 On Windows, `ElevatedSandboxCaptureRequest` and
 `run_windows_sandbox_capture_elevated` select the elevated capture path without
 going through the CLI.
+
+Remove the `use_private_desktop` argument from `run_sandbox_capture` and
+the field of the same name from `ElevatedSandboxCaptureRequest`. Both Windows
+backends now require a private desktop.
+
+When upgrading, replace the CLI and both helpers together. Keep the new
+`yj-sandbox-resources` directory beside `bin`.
 
 ## Build
 
@@ -195,13 +202,13 @@ Windows produces:
 
 ```text
 target/release/yj-sandbox-run.exe
-target/release/codex-command-runner.exe
-target/release/codex-windows-sandbox-setup.exe
+target/release/yj-sandbox-command-runner.exe
+target/release/yj-sandbox-setup.exe
 ```
 
-Run the Windows Gemini E2E suite after building. It verifies the default mode,
-native Schannel curl, Low Integrity, multiple writable roots, outside-write
-denial, Git/npm HTTPS, nested processes, and exit-code propagation:
+Run the Windows Gemini E2E suite after building. It selects `gemini` explicitly
+and verifies native Schannel curl, Low Integrity, multiple writable roots,
+outside-write denial, Git/npm HTTPS, nested processes, and exit-code propagation:
 
 ```powershell
 & .\tools\test-gemini-e2e.ps1

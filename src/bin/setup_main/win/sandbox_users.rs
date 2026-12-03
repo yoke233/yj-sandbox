@@ -1,9 +1,9 @@
 use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rand::RngCore;
-use rand::SeedableRng;
-use rand::rngs::SmallRng;
+use rand::Rng;
+use rand::rngs::OsRng;
+use rand::seq::SliceRandom;
 use serde::Serialize;
 use std::ffi::OsStr;
 use std::ffi::c_void;
@@ -270,15 +270,21 @@ pub fn sid_bytes_to_psid(sid: &[u8]) -> Result<*mut c_void> {
 fn random_password() -> String {
     const CHARS: &[u8] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+";
-    let mut rng = SmallRng::from_entropy();
-    let mut buf = [0u8; 24];
-    rng.fill_bytes(&mut buf);
-    buf.iter()
-        .map(|b| {
-            let idx = (*b as usize) % CHARS.len();
-            CHARS[idx] as char
-        })
-        .collect()
+    let (uppercase, rest) = CHARS.split_at(26);
+    let (lowercase, rest) = rest.split_at(26);
+    let (digits, symbols) = rest.split_at(10);
+    let classes = [uppercase, lowercase, digits, symbols];
+    // NetUserSetInfo can reject passwords missing a required character class.
+    let mut rng = OsRng;
+    let mut password = [0u8; 24];
+    for (slot, class) in password.iter_mut().zip(classes) {
+        *slot = class[rng.gen_range(0..class.len())];
+    }
+    for slot in &mut password[classes.len()..] {
+        *slot = CHARS[rng.gen_range(0..CHARS.len())];
+    }
+    password.shuffle(&mut rng);
+    password.into_iter().map(char::from).collect()
 }
 
 #[derive(Serialize)]
@@ -510,4 +516,28 @@ pub(super) fn commit_setup_marker(
         ))
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::random_password;
+
+    #[test]
+    fn generated_passwords_meet_sandbox_account_policy() {
+        const SYMBOLS: &[u8] = b"!@#$%^&*()-_=+";
+        for _ in 0..256 {
+            let password = random_password();
+            let bytes = password.as_bytes();
+            assert_eq!(bytes.len(), 24);
+            assert!(
+                bytes
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || SYMBOLS.contains(byte))
+            );
+            assert!(bytes.iter().any(u8::is_ascii_uppercase));
+            assert!(bytes.iter().any(u8::is_ascii_lowercase));
+            assert!(bytes.iter().any(u8::is_ascii_digit));
+            assert!(bytes.iter().any(|byte| SYMBOLS.contains(byte)));
+        }
+    }
 }

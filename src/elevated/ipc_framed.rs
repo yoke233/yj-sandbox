@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 /// Protocol version shared by the parent process and elevated command runner.
-pub const IPC_PROTOCOL_VERSION: u8 = 5;
+pub const IPC_PROTOCOL_VERSION: u8 = 6;
 
 /// Length-prefixed, JSON-encoded frame.
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -64,8 +64,6 @@ pub struct SpawnRequest {
     pub tty: bool,
     #[serde(default)]
     pub stdin_open: bool,
-    #[serde(default)]
-    pub use_private_desktop: bool,
 }
 
 /// Ack from runner after it spawns the child process.
@@ -197,7 +195,6 @@ mod tests {
                     timeout_ms: Some(1000),
                     tty: false,
                     stdin_open: false,
-                    use_private_desktop: false,
                 }),
             },
         };
